@@ -11,12 +11,13 @@ import requests
 
 
 from discovery.registry import schemas
-from discovery.registry.common import NoEntityError, RegistryError
+from discovery.registry.common import NoEntityError, RegistryError, ValidatedDict
 from discovery.utils.indices import save_schema_index_meta, refresh
 from discovery.utils.adapters import DDEBaseSchemaLoader, SchemaAdapter, get_latest_schema_org_version
 from discovery.utils.update import monthly_schemaorg_update
 
 from biothings_schema.dataload import BaseSchemaLoader
+from biothings_schema.validator import SchemaValidationError
 
 class TestDDEBaseSchemaLoader:
     def test_biothings_schema_compatibility(self):
@@ -692,3 +693,72 @@ class TestReindexClasses:
 
         assert "does_not_exist" in result["failed"]
         assert self.NAMESPACE in result["reindexed"]
+
+
+class TestAllowedValidationErrors:
+    """
+    ALLOWED_VALIDATION_ERRORS lets specific namespaces pass selected validation
+    errors, e.g. cvisb schemas that define a shared property once per class.
+    """
+
+    NAMESPACE = "test-dup-labels"
+
+    @staticmethod
+    def _schema(extra_records=()):
+        """test:creator is defined twice, once per class, with different descriptions."""
+        return {
+            "@context": {
+                "schema": "http://schema.org/",
+                "rdfs": "http://www.w3.org/2000/01/rdf-schema#",
+                "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+                "test": "http://example.org/test/",
+            },
+            "@graph": [
+                {"@id": "test:Book", "@type": "rdfs:Class", "rdfs:label": "Book",
+                 "rdfs:comment": "A book.", "rdfs:subClassOf": {"@id": "schema:CreativeWork"}},
+                {"@id": "test:Movie", "@type": "rdfs:Class", "rdfs:label": "Movie",
+                 "rdfs:comment": "A movie.", "rdfs:subClassOf": {"@id": "schema:CreativeWork"}},
+                {"@id": "test:creator", "@type": "rdf:Property", "rdfs:label": "creator",
+                 "rdfs:comment": "Author of the book.",
+                 "schema:domainIncludes": {"@id": "test:Book"},
+                 "schema:rangeIncludes": {"@id": "schema:Text"}},
+                {"@id": "test:creator", "@type": "rdf:Property", "rdfs:label": "creator",
+                 "rdfs:comment": "Director of the movie.",
+                 "schema:domainIncludes": {"@id": "test:Movie"},
+                 "schema:rangeIncludes": {"@id": "schema:Text"}},
+                *extra_records,
+            ],
+        }
+
+    def _build(self, doc, namespace):
+        return schemas._build_schema_adapter(
+            ValidatedDict(doc), namespace, None, base_schema_loader=BaseSchemaLoader()
+        )
+
+    def test_cvisb_namespaces_allow_duplicate_labels(self):
+        assert schemas.ALLOWED_VALIDATION_ERRORS["cvisb-dataset"] == {"dup_label"}
+        assert schemas.ALLOWED_VALIDATION_ERRORS["cvisb-patient"] == {"dup_label"}
+
+    def test_duplicate_labels_fail_for_other_namespaces(self):
+        with pytest.raises(SchemaValidationError) as exc:
+            self._build(self._schema(), self.NAMESPACE)
+        assert exc.value.error_type == "dup_label"
+
+    def test_allowed_namespace_keeps_per_class_property(self, monkeypatch):
+        monkeypatch.setitem(schemas.ALLOWED_VALIDATION_ERRORS, self.NAMESPACE, {"dup_label"})
+        classes = {c["name"]: c for c in self._build(self._schema(), self.NAMESPACE).get_classes(include_ref=False)}
+
+        def creator(cls):
+            return {p["curie"]: p for p in classes[cls]["properties"]}["test:creator"]["description"]
+
+        assert creator("test:Book") == "Author of the book."
+        assert creator("test:Movie") == "Director of the movie."
+        assert classes["test:Book"]["parent_classes"] == [["schema:Thing", "schema:CreativeWork"]]
+
+    def test_allowed_namespace_still_fails_on_other_errors(self, monkeypatch):
+        monkeypatch.setitem(schemas.ALLOWED_VALIDATION_ERRORS, self.NAMESPACE, {"dup_label"})
+        lowercase_class = {"@id": "test:badclass", "@type": "rdfs:Class", "rdfs:label": "badclass",
+                           "rdfs:comment": "Not capitalized.", "rdfs:subClassOf": {"@id": "schema:Thing"}}
+        with pytest.raises(SchemaValidationError) as exc:
+            self._build(self._schema([lowercase_class]), self.NAMESPACE)
+        assert exc.value.error_type == "invalid_class_label"
