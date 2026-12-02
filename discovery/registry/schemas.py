@@ -34,9 +34,46 @@ SCHEMAS = {
 
 EXTENSION_OWNER = "cwu@scripps.edu"
 
+# Validation errors (biothings_schema error_type) that are tolerated for
+# specific namespaces, so these schemas can be registered, updated and
+# reindexed as they are written. Every other validation error still fails.
+#
+# cvisb-dataset, cvisb-patient: each shared property (identifier, name, url,
+# creator, ...) is defined once per class it applies to, with a class-specific
+# description, marginality, etc. biothings_schema rejects repeated labels
+# ("dup_label"), but builds each class with its own version of the property
+# when the check is not enforced, which is the intended result.
+ALLOWED_VALIDATION_ERRORS = {
+    "cvisb-dataset": {"dup_label"},
+    "cvisb-patient": {"dup_label"},
+}
+
 # ----------------
 #    Helpers
 # ----------------
+
+
+def _build_schema_adapter(schema, namespace, schema_org_version, **kwargs):
+    """Create the SchemaAdapter for a registered schema, enforcing validation."""
+    # Namespaces in ALLOWED_VALIDATION_ERRORS are validated without stopping at
+    # the first error; they fail only on errors outside their allowed types.
+    allowed = ALLOWED_VALIDATION_ERRORS.get(namespace)
+    if not allowed:
+        return SchemaAdapter(schema, schema_org_version=schema_org_version, **kwargs)
+
+    adapter = SchemaAdapter(
+        schema,
+        schema_org_version=schema_org_version,
+        validator_options={"raise_on_validation_error": False},
+        **kwargs,
+    )
+    errors = [err for err in adapter.validator.validation_errors if not err.warning]
+    blocking = [err for err in errors if err.error_type not in allowed]
+    if blocking:
+        raise blocking[0]
+    for err in errors:
+        logger.warning('Allowed validation error in "%s" (%s): %s', namespace, err.error_type, err)
+    return adapter
 
 
 def _add_schema_class(schema, namespace, dryrun=False, schema_org_version=None):
@@ -58,7 +95,7 @@ def _add_schema_class(schema, namespace, dryrun=False, schema_org_version=None):
         schema_classes = schema.get_classes()
     else:
         try:
-            schema = SchemaAdapter(schema, schema_org_version=schema_org_version)
+            schema = _build_schema_adapter(schema, namespace, schema_org_version)
             schema_classes = schema.get_classes(
                 include_ref=False
             )  # only get those defined classes
